@@ -54,8 +54,9 @@ function main()
     while true do
         wait(0)
 
-        -- Ask CPad which button sprint is on rather than assuming Cross:
-        -- CPad::GetSprint (0x5407A0) reads Circle under Mode 2.
+        -- Ask CPad which button sprint is on rather than assuming Cross.
+        -- CPad::GetSprint (0x5407A0) reads Circle under Mode 2, though in SA
+        -- that branch is unreachable - see the note in akacross.pad.
         local sprint = pad.sprintButton()
 
         -- Activation is the player's own sprint input, whatever it is bound to

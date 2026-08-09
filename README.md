@@ -5,8 +5,9 @@ tapping the sprint button once per frame straight into `CPad`.
 
 Hold your normal sprint key. That is the whole interface: no menu, no config,
 no extra keybind. It reads the game's own sprint input, so a rebound key or a
-gamepad works, and the Classic control setup (which maps sprint to Circle
-instead of Cross) works too.
+gamepad works - `CControllerConfigManager` funnels every physical key and button
+into the same `CControllerState` field, so there is nothing to configure per
+input device.
 
 ## Install
 

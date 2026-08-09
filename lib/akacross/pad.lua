@@ -253,7 +253,15 @@ function M.areControlsDisabled(padIndex)
 end
 
 --- Which button CPad::GetSprint (0x5407A0) reads under the current Mode.
---- Modes 0, 1 and 3 use Cross; mode 2 ("Classic Configuration") uses Circle.
+--- Modes 0, 1 and 3 use Cross; mode 2 uses Circle.
+--- NOTE: in SA the mode 2 branch is unreachable. CPad::Mode is written in
+--- exactly one place in the whole game, `pad.Mode = 0` in CPad::Initialise
+--- (0x541D90), and nothing ever changes it - the switch is III/VC leftovers
+--- from when the Controller Setup menu offered four button configurations.
+--- Keyboard vs gamepad is CMenuManager::m_ControlMethod, which is unrelated:
+--- CControllerConfigManager funnels every input device into the same
+--- CControllerState field. This is kept because reading Mode costs one load
+--- and makes the mapping explicit, not because it can currently fire.
 ---@param padIndex number|nil default 0
 ---@return number eButtonId
 function M.sprintButton(padIndex)
