@@ -43,6 +43,37 @@ replaces spent `wait(10)` on a single tap.
 `lib/akacross/pad.lua` writes `OldState` too, so one call per frame is a
 complete tap with no released frame in between.
 
+## Dropping out of sprint on release
+
+Letting go of the sprint key does not, on its own, leave the sprint move state.
+`CTaskSimplePlayerOnFoot` enters it with:
+
+```c
+else if (player->ControlButtonSprint(SPRINT_GROUND) >= 1.0f)
+    player->m_nMoveState = PEDMOVE_SPRINT;
+```
+
+and `GetButtonSprintResults` returns `1.0f` for *any* accumulator above zero,
+only reaching `0.0f` at exactly zero:
+
+```c
+if (m_fMoveSpeed <= PLAYER_SPRINT_THRESHOLD)   // 5.0
+    return m_fMoveSpeed <= 0.0f ? 0.0f : 1.0f;
+```
+
+So the accumulator has to decay all the way down before you leave `PEDMOVE_SPRINT`,
+and you are stuck sprinting - unable to settle, aim and shoot - for that whole
+tail. Tapping makes this worse than stock, because it pins the accumulator at
+the 10.0 cap, which is the longest decay available.
+
+sprint zeroes `m_fMoveSpeed` the moment the key comes up, so the sprint state
+ends on the very next frame: movement drops off at once and the weapon comes up.
+A re-press ramps from zero again, costing about three frames at 144 fps.
+
+The write is behind the same on-foot / controls-available gate as the tapping.
+In a vehicle Cross is the throttle, so an ungated reset would fire every time
+you lifted off.
+
 ## Measurements
 
 Tap rate swept against the accumulator floor over a sprint burst at 144 fps,

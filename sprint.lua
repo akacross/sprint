@@ -1,6 +1,6 @@
 script_name("sprint")
 script_author("akacross")
-script_version("1.0")
+script_version("1.1")
 script_url("https://github.com/akacross/")
 
 --[[
@@ -38,13 +38,45 @@ script_url("https://github.com/akacross/")
     Only one tap per frame holds the accumulator at the cap; anything thinner
     lets it sag between taps. 10.0 is the game's own ceiling, so this is as fast
     as the input path goes.
+
+    DROPPING OUT OF SPRINT ON RELEASE
+    ---------------------------------
+    CTaskSimplePlayerOnFoot enters the sprint move state like this:
+
+        else if (player->ControlButtonSprint(SPRINT_GROUND) >= 1.0f)
+            player->m_nMoveState = PEDMOVE_SPRINT;
+
+    and GetButtonSprintResults returns 1.0f for ANY accumulator above zero:
+
+        if (m_fMoveSpeed <= PLAYER_SPRINT_THRESHOLD)   // 5.0
+            return m_fMoveSpeed <= 0.0f ? 0.0f : 1.0f;
+
+    So letting go of the key does not leave PEDMOVE_SPRINT. The accumulator has
+    to decay all the way to exactly 0 first, and you stay locked in the sprint
+    state - unable to settle, aim and shoot - for the whole of that tail. This
+    script makes that worse than stock by pinning the accumulator at the 10.0
+    cap, which is the longest decay there is.
+
+    Zeroing it the moment the key comes up ends the sprint state on the very
+    next frame, so movement drops off immediately and the weapon comes up.
+    A re-press ramps from zero again, which costs about three frames at 144 fps.
 ]]
 
+local ffi = require 'ffi'
 local pad = require 'akacross.pad'
+
+-- CWorld::Players (0xB7CD98) + CPlayerInfo::m_PlayerData (0x04, embedded right
+-- after CPlayerPed* m_pPed) + CPlayerPedData::m_fMoveSpeed (0x1C). Static, so
+-- there is no pointer to walk and nothing to null-check. GTA SA 1.0 US, same as
+-- the CPad address akacross.pad is built on.
+local moveSpeed = ffi.cast('float*', 0xB7CDB8)
 
 -- Set on the tick after we write the sprint button, so the stale-read guard
 -- below knows there is a write of ours sitting in NewState.
 local wroteLastTick = false
+
+-- Whether sprint was actually held during the previous script tick.
+local wasHeldLastTick = false
 
 function main()
     if not isSampLoaded() or not isSampfuncsLoaded() then return end
@@ -75,14 +107,28 @@ function main()
             held = false
         end
 
-        if held
-            and (isCharOnFoot(playerPed) or isCharInWater(playerPed))
-            and not pad.areControlsDisabled()
-        then
-            pad.setKeyJustDown(sprint)
-            wroteLastTick = true
-        else
-            wroteLastTick = false
+        local releasing = wasHeldLastTick and not held
+        local tapped = false
+
+        -- Both the tap and the release reset sit behind the same gate. In a
+        -- vehicle Cross is the throttle, so an ungated reset would fire every
+        -- time the player lifts off, writing player state in exactly the
+        -- situations this script otherwise declines to touch. The gate is only
+        -- evaluated when there is something to do, to keep the idle path to two
+        -- memory reads.
+        if held or releasing then
+            local onFoot = isCharOnFoot(playerPed) or isCharInWater(playerPed)
+            if onFoot and not pad.areControlsDisabled() then
+                if held then
+                    pad.setKeyJustDown(sprint)
+                    tapped = true
+                else
+                    moveSpeed[0] = 0.0
+                end
+            end
         end
+
+        wroteLastTick = tapped
+        wasHeldLastTick = held
     end
 end
