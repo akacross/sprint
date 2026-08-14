@@ -74,6 +74,8 @@ The write is behind the same on-foot / controls-available gate as the tapping.
 In a vehicle Cross is the throttle, so an ungated reset would fire every time
 you lifted off.
 
+The idea and the `0xB7CDB8` address are Alex's, from HZ.
+
 ## Measurements
 
 Tap rate swept against the accumulator floor over a sprint burst at 144 fps,
@@ -108,6 +110,8 @@ there would latch sprint on permanently.
 Offsets and behaviour taken from
 [gta-reversed](https://github.com/gta-reversed/gta-reversed)
 (`Pad.h`, `ControllerState.h`, `PlayerPed.cpp`, `Scripts/RunningScript.cpp`).
+
+The release reset - both the idea and the `0xB7CDB8` address - is Alex's, from HZ.
 
 Descended from checkdasound's AutoBicycleRunSwimOnMaxSpeed, which used the
 `setGameKeyState` on/off/wait pattern.

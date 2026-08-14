@@ -60,6 +60,8 @@ script_url("https://github.com/akacross/")
     Zeroing it the moment the key comes up ends the sprint state on the very
     next frame, so movement drops off immediately and the weapon comes up.
     A re-press ramps from zero again, which costs about three frames at 144 fps.
+
+    The idea and the 0xB7CDB8 address are Alex's, from HZ.
 ]]
 
 local ffi = require 'ffi'
