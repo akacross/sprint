@@ -1,7 +1,7 @@
 script_name("sprint")
 script_author("akacross")
-script_version("1.1")
-script_url("https://github.com/akacross/")
+script_version("1.2")
+script_url("https://gitlab.com/akacross/sprint")
 
 --[[
     Maximum sprint speed on foot and in water, by tapping the sprint button
