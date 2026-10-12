@@ -1,7 +1,10 @@
 script_name("sprint")
 script_author("akacross")
-script_version("1.2")
+script_version("1.3")
 script_url("https://gitlab.com/akacross/sprint")
+
+-- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
+do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
 
 --[[
     Maximum sprint speed on foot and in water, by tapping the sprint button
