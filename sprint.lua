@@ -74,7 +74,7 @@ local pad = require 'akacross.pad'
 -- after CPlayerPed* m_pPed) + CPlayerPedData::m_fMoveSpeed (0x1C). Static, so
 -- there is no pointer to walk and nothing to null-check. GTA SA 1.0 US, same as
 -- the CPad address akacross.pad is built on.
-local moveSpeed = ffi.cast('float*', 0xB7CDB8)
+local moveSpeed = require('akacross.platform').ptr('float*', 0xB7CDB8)
 
 -- Set on the tick after we write the sprint button, so the stale-read guard
 -- below knows there is a write of ours sitting in NewState.
