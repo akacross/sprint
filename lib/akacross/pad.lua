@@ -1,34 +1,13 @@
 --[[
     akacross.pad - direct CPad access via FFI.
 
-    WHY THIS EXISTS
-    ---------------
-    MoonLoader's setGameKeyState / getPadState / isButtonPressed go through the
-    opcode layer for what are, in the game, plain int16 loads and stores inside
-    CPad. For an input spammer that runs every frame the call overhead is real,
-    but the bigger problem is that setGameKeyState can only touch NewState.
+    setGameKeyState can only write NewState, but half of GTA's input is edge
+    based: BUTTON_IS_PRESSED(b) == NewState.b && !OldState.b, and CPad::Update
+    (0x541C40) starts each frame with OldState = NewState. Clearing OldState[b]
+    and setting NewState[b] in the same tick reads as "just pressed" every
+    frame - the fastest tap the game can observe (setKeyJustDown).
 
-    Half of GTA's input API is edge based:
-
-        BUTTON_IS_DOWN(b)    == NewState.b
-        BUTTON_IS_PRESSED(b) == NewState.b && !OldState.b     <- the edge
-
-    and CPad::Update (0x541C40) begins each frame with `OldState = NewState`.
-    So if you hold a button by writing NewState every frame, the next frame's
-    OldState copies your held value and the edge never fires again. That is why
-    scripts that spam sprint have to write 255, wait a frame or ten, write 0,
-    wait again: they are manufacturing the edge out of NewState alone, and they
-    pay one or more frames per tap for it.
-
-    Writing OldState directly removes that. Clear OldState[b] and set
-    NewState[b] in the same tick and the button reads as "just pressed" on that
-    frame, every frame, with no off-frame in between. That is the fastest tap
-    rate the game can observe, and it costs one store extra.
-
-    LAYOUT SOURCE
-    -------------
-    All offsets come from gta-reversed (source/game_sa/Pad.h,
-    ControllerState.h, Scripts/RunningScript.cpp):
+    Layout (gta-reversed: Pad.h, ControllerState.h, Scripts/RunningScript.cpp):
 
         CPad::Pads              0xB73458   (CPad[2], sizeof(CPad) == 0x134)
         CPad::NewState          +0x000     CControllerState, 0x30 bytes
@@ -37,73 +16,39 @@
         CPad::DisablePlayerControls +0x10E
         CPad::JustOutOfFrontEnd +0x117
 
-    CControllerState is 24 consecutive int16 fields, and eButtonId (the key
-    argument of opcodes 00E1 / 00E2 and of setGameKeyState) indexes the first
-    20 of them in order, so button id N is simply the Nth int16. That is
-    literally what CRunningScript::GetPadState (0x485B10) does with a switch.
+    CControllerState is 24 int16s; eButtonId (opcodes 00E1/00E2,
+    setGameKeyState) indexes the first 20 in order (CRunningScript::GetPadState
+    0x485B10). A pressed button is 255; the game only tests for non-zero.
 
-    A pressed button is 255 in vanilla (ControllerConfigManager writes 255);
-    anything non zero works, since the game only tests for truth.
+    lockMovement() zeroes the movement fields every frame instead of setting
+    DisablePlayerControls (lockPlayerControl's single global flag, which also
+    blocks the pause menu): look and pause keep working. Mouse buttons live in
+    CMouseControllerState (0xB73418) and are cleared too; weapon cycling
+    arrives through the wheel before NewState, so the game's
+    bDisablePlayerCycleWeapon is set and restored on release.
 
-    MOVEMENT LOCK
-    -------------
-    lockMovement() is the other half: instead of injecting input, hold every
-    movement field at zero. MoonLoader's lockPlayerControl sets
-    CPad::DisablePlayerControls, which the game itself honours but which also
-    kills the pause menu and is a single global flag several scripts fight
-    over. Zeroing NewState leaves Mode, Start and the camera axes alone, so
-    the player can still look around and pause while being unable to move,
-    shoot or switch weapons.
+    lockCameraLook() zeroes the mouse delta and the right stick: the cameras
+    (Process_1rstPersonPedOnPC 0x50EB70, Process_Rocket 0x511B50,
+    Process_FollowPedWithMouse 0x50F970, Process_FollowCar_SA 0x5245B0) use
+    the mouse delta when non-zero, else LookAroundLeftRight/UpDown (0x540BD0,
+    0x540CC0). Only the stick branch checks DisablePlayerControls, so
+    lockPlayerControl leaves mouse look running.
 
-    It must be re-applied every frame, because CPad::Update refills NewState
-    from the real device. Mouse buttons live outside CPad entirely, in
-    CMouseControllerState (0xB73418), and are cleared alongside; the x/y/z
-    deltas are left alone so mouse look keeps working. Weapon cycling comes in
-    through the wheel *before* NewState, via CControllerConfigManager, so it
-    needs the game's own bDisablePlayerCycleWeapon flag - saved on the way in
-    and restored on release, since it is not ours to own.
-
-    CAMERA LOOK
-    -----------
-    Camera look is a separate input path with two branches, and only one of
-    them is a button. CCam::Process_1rstPersonPedOnPC (0x50EB70),
-    Process_Rocket (0x511B50) and the two the reversal has not reached yet,
-    Process_FollowPedWithMouse (0x50F970) and Process_FollowCar_SA (0x5245B0),
-    all do the same thing:
-
-        amountMouseMoved = CPad::NewMouseControllerState.GetAmountMouseMoved()
-        if (!amountMouseMoved.IsZero()) {
-            m_fHorizontalAngle += -3.0f * moved.x * fov * m_fMouseAccelHorzntl
-            m_fVerticalAngle   += +4.0f * moved.y * fov * m_fMouseAccelVertical
-        } else {
-            ... pad->LookAroundLeftRight(ped) / LookAroundUpDown(ped)
-        }
-
-    Note what the mouse branch does NOT check: DisablePlayerControls. The stick
-    branch does - CPad::LookAroundLeftRight (0x540BD0) and LookAroundUpDown
-    (0x540CC0) both open with `if (DisablePlayerControls) return 0`. So
-    MoonLoader's lockPlayerControl, which is just that flag, stops gamepad and
-    keyboard look and leaves mouse look running at full speed. There is no
-    camera-side flag for it either; CCamera has no "look disabled" bool, only
-    the m_fMouseAccel* sensitivity pair the options menu writes.
-
-    lockCameraLook() therefore works on the input, zeroing the mouse delta and
-    the right stick before the camera reads them. Frame order in CGame::Process
-    (0x53BEE0) is what makes that safe:
+    Frame order in CGame::Process (0x53BEE0):
 
         CPad::UpdatePads()      <- fills NewMouseControllerState
         CTheScripts::Process()  <- the script tick lands here
         CWorld::Process()       <- ped tasks read NewState (why sprint works)
         TheCamera.Process()     <- reads the mouse delta
 
-    Both locks must therefore be driven from the script thread (main / wait(0)),
-    not from a render callback like onDrawFrame, which runs after all of this
-    and would write values the frame has already consumed.
+    So both locks run from the script thread (main / wait(0)), never from a
+    render callback, which runs after the frame consumed the values.
 ]]
 
 local ffi = require 'ffi'
+local gamePtr = require('akacross.platform').ptr   -- ReSAMP's own CPad on 64-bit, the same layout
 
-local M = { _VERSION = '0.4.1' }
+local M = { _VERSION = '0.4.3' }
 
 if not pcall(ffi.typeof, 'acp_Pad') then
     ffi.cdef[[
@@ -190,37 +135,24 @@ assert(ffi.sizeof('acp_Pad') == 0x134, 'acp_Pad size mismatch')
 assert(ffi.sizeof('acp_MouseControllerState') == 0x14, 'acp_MouseControllerState size mismatch')
 
 -- CPad::Pads, 0xB73458
-local pads = ffi.cast('acp_Pad*', 0xB73458)
+local pads = gamePtr('acp_Pad*', 0xB73458)
 
 -- CPad::NewMouseControllerState, 0xB73418. One global device, not per pad.
-local mouseState = ffi.cast('acp_MouseControllerState*', 0xB73418)
+local mouseState = gamePtr('acp_MouseControllerState*', 0xB73418)
 
--- The other two thirds of the rotation CPad::UpdateMouse (0x53F3C0) performs:
---
---     Temp  <- DirectInput, raw, this frame
---     Old   <- New
---     New   <- Temp
---
--- New is the one everything reads and therefore the one anything suppressing
--- input will have zeroed. Temp is the same frame's value before that happened,
--- which makes the pair a diagnostic: deltas in Temp with zeroes in New means
--- something downstream is eating the mouse, and deltas in both means the mouse
--- is fine and the camera is being driven from somewhere else entirely.
-local mouseTemp = ffi.cast('acp_MouseControllerState*', 0xB73404)
-local mouseOld  = ffi.cast('acp_MouseControllerState*', 0xB7342C)
+-- CPad::UpdateMouse (0x53F3C0) rotates Temp (raw DirectInput, this frame) ->
+-- New, New -> Old. New is what everything reads (and what suppression
+-- zeroes); deltas in Temp with zeroes in New mean something is eating the
+-- mouse.
+local mouseTemp = gamePtr('acp_MouseControllerState*', 0xB73404)
+local mouseOld  = gamePtr('acp_MouseControllerState*', 0xB7342C)
 
 -- CCamera::m_fMouseAccelVertical (0xB6EC18) and m_fMouseAccelHorzntl
--- (0xB6EC1C). Statics, not members of TheCamera.
---
--- The horizontal one is shared ground and this module is not its owner.
--- akacross.settings maps it as `mouseSensitivity`, because the Options
--- screen's Mouse Sensitivity slider is literally this float (0x5735EA) and it
--- is the one of the pair that CMenuManager saves to gta_sa.set. Reading it
--- here is free; writing it is what setMouseSensitivity below warns about, and
--- nothing in the suite does. sensitivity.lua scales the per-frame look delta
--- instead and never touches either address.
-local mouseAccelV = ffi.cast('float*', 0xB6EC18)
-local mouseAccelH = ffi.cast('float*', 0xB6EC1C)
+-- (0xB6EC1C), statics. The horizontal one is the Options screen's Mouse
+-- Sensitivity (saved to gta_sa.set; akacross.settings maps it): read it
+-- freely, write it only through setMouseSensitivity's caveats.
+local mouseAccelV = gamePtr('float*', 0xB6EC18)
+local mouseAccelH = gamePtr('float*', 0xB6EC1C)
 
 M.MAX_PADS = 2
 M.PRESSED  = 255
@@ -253,11 +185,9 @@ M.BUTTON = {
     RIGHTSHOCK      = 19,
 }
 
--- The four CControllerState fields past eButtonId. They sit in the same int16
--- array, but the 00E1 / 00E2 opcodes cannot address them, so they are kept out
--- of M.BUTTON - everything above RIGHTSHOCK is rejected by setKeyState and the
--- other button helpers on purpose. Reach them through getPad() or the raw
--- index, as lockMovement does.
+-- The four CControllerState fields past eButtonId: 00E1/00E2 cannot address
+-- them, so the button helpers reject them; reach them through getPad() or the
+-- raw index.
 M.FIELD = {
     CHAT_INDICATED     = 20,
     PED_WALK           = 21,
@@ -265,8 +195,7 @@ M.FIELD = {
     RADIO_TRACK_SKIP   = 23,
 }
 
---- CPad::GetPad (0x53FB70). Returns the raw cdata pad, for callers that want
---- to poke fields this module does not wrap.
+--- CPad::GetPad (0x53FB70): the raw cdata pad.
 ---@param index number|nil pad index, 0 or 1 (default 0)
 ---@return ffi.cdata* acp_Pad*
 function M.getPad(index)
@@ -285,10 +214,8 @@ function M.getPadState(player, key)
     return M.getPad(player).NewState.btn[key]
 end
 
---- Previous frame's value of a button. CPad::Update opens each frame with
---- `OldState = NewState`, so this is what NewState held when the last pad
---- refresh happened, and it doubles as a way to tell whether a refresh has
---- happened since you last wrote NewState yourself.
+--- Previous frame's value of a button (what NewState held at the last pad
+--- refresh).
 ---@param player number player index (pad index)
 ---@param key number eButtonId
 ---@return number int16 state
@@ -306,8 +233,7 @@ function M.isButtonPressed(player, key)
     return M.getPadState(player, key) ~= 0 and pads[0].JustOutOfFrontEnd == 0
 end
 
---- True edge test, BUTTON_IS_PRESSED: down now and up last frame. This is what
---- the sprint / accelerate tap counters actually consume.
+--- BUTTON_IS_PRESSED: down now, up last frame (what the tap counters consume).
 ---@param player number player index (pad index)
 ---@param key number eButtonId
 ---@return boolean
@@ -317,8 +243,7 @@ function M.isButtonJustPressed(player, key)
     return pad.NewState.btn[key] ~= 0 and pad.OldState.btn[key] == 0
 end
 
---- setGameKeyState equivalent: writes NewState only. Same semantics as the
---- MoonLoader native, just without the opcode round trip.
+--- setGameKeyState without the opcode round trip: writes NewState only.
 ---@param key number eButtonId
 ---@param state number int16 value, 255 for a normal press
 ---@param padIndex number|nil default 0
@@ -328,9 +253,7 @@ function M.setKeyState(key, state, padIndex)
 end
 
 --- Force a "just pressed" edge for this frame: NewState set, OldState cleared.
---- One call per frame gives one tap per frame, the fastest rate the game can
---- see, with no released frame in between. This is the reason this module
---- exists; setGameKeyState cannot express it.
+--- Once per frame is one tap per frame, with no released frame between.
 ---@param key number eButtonId
 ---@param state number|nil int16 value, default 255
 ---@param padIndex number|nil default 0
@@ -358,34 +281,25 @@ function M.getMode(padIndex)
     return M.getPad(padIndex).Mode
 end
 
---- CPad::DisablePlayerControls (0x10E). Non zero means GetSprint, GetAccelerate
---- and friends all return 0 no matter what is in NewState, so spamming input
---- during a cutscene or a garage transition is wasted work.
+--- CPad::DisablePlayerControls (0x10E). Non-zero: GetSprint, GetAccelerate and
+--- friends return 0 whatever NewState holds.
 ---@param padIndex number|nil default 0
 ---@return boolean
 function M.areControlsDisabled(padIndex)
     return M.getPad(padIndex).DisablePlayerControls ~= 0
 end
 
---- Which button CPad::GetSprint (0x5407A0) reads under the current Mode.
---- Modes 0, 1 and 3 use Cross; mode 2 uses Circle.
---- NOTE: in SA the mode 2 branch is unreachable. CPad::Mode is written in
---- exactly one place in the whole game, `pad.Mode = 0` in CPad::Initialise
---- (0x541D90), and nothing ever changes it - the switch is III/VC leftovers
---- from when the Controller Setup menu offered four button configurations.
---- Keyboard vs gamepad is CMenuManager::m_ControlMethod, which is unrelated:
---- CControllerConfigManager funnels every input device into the same
---- CControllerState field. This is kept because reading Mode costs one load
---- and makes the mapping explicit, not because it can currently fire.
+--- Which button CPad::GetSprint (0x5407A0) reads under the current Mode:
+--- Cross, or Circle in mode 2. Mode is only ever 0 in SA (CPad::Initialise
+--- 0x541D90); the branch is kept because reading it costs one load.
 ---@param padIndex number|nil default 0
 ---@return number eButtonId
 function M.sprintButton(padIndex)
     return M.getMode(padIndex) == 2 and M.BUTTON.CIRCLE or M.BUTTON.CROSS
 end
 
---- Which button CPad::GetAccelerate (0x5403F0) reads under the current Mode.
---- Modes 0, 1 and 2 use Cross; mode 3 uses the right stick Y axis instead, in
---- which case there is no button to tap and this returns nil.
+--- Which button CPad::GetAccelerate (0x5403F0) reads: Cross, or nil in mode 3
+--- (the right stick).
 ---@param padIndex number|nil default 0
 ---@return number|nil eButtonId
 function M.accelerateButton(padIndex)
@@ -393,23 +307,15 @@ function M.accelerateButton(padIndex)
     return M.BUTTON.CROSS
 end
 
--- Sniper zoom is not a CPad field, it is a pair of predicates over NewState,
--- and the pair does not agree with itself on which button means what:
+-- Sniper zoom is a pair of predicates over NewState:
 --
 --                          modes 0, 1, 3                mode 2
 --     SniperZoomIn    LeftShoulder2  || Square       Triangle
 --     SniperZoomOut   RightShoulder2 || Cross        Square
 --
--- Square is zoom IN in the common modes and zoom OUT in mode 2, which is the
--- reason to read these through named helpers rather than testing the buttons
--- by hand. Both functions open with the same DisablePlayerControls guard as
--- the rest of CPad, and both return false for any Mode above 3.
---
--- Reimplemented rather than called. The originals are __thiscall bools, and
--- their mode 2 branch ends in `setne al` over an EAX that still holds Mode
--- from the `movzx` above it, so the return is 2 or 3 in the false case and
--- only AL is meaningful. Reading it back as an int32 through ffi.cast gets
--- that wrong; five int16 loads in Lua cannot.
+-- Both start with the DisablePlayerControls guard and return false above mode
+-- 3. Reimplemented, not called: the __thiscall originals return only AL
+-- meaningfully, which an int32 ffi read gets wrong.
 
 --- CPad::SniperZoomIn (0x540B30).
 ---@param padIndex number|nil default 0
@@ -435,10 +341,8 @@ function M.sniperZoomOut(padIndex)
     return pad.NewState.RightShoulder2 ~= 0 or pad.NewState.ButtonCross ~= 0
 end
 
---- Which way the sniper scope is being zoomed this frame, if either.
---- Out wins a tie, which is reachable: in modes 0, 1 and 3 nothing stops
---- LeftShoulder2 and Cross being down together, and the game itself resolves
---- that the same way, by testing zoom out first.
+--- Which way the sniper scope is zoomed this frame, if either. Out wins a tie,
+--- as in the game (zoom out is tested first).
 ---@param padIndex number|nil default 0
 ---@return boolean zooming
 ---@return number|nil direction M.ZOOM.OUT or M.ZOOM.IN
@@ -455,9 +359,8 @@ function M.getMouse()
     return mouseState
 end
 
---- CPad::TempMouseControllerState (0xB73404), the raw DirectInput read for
---- this frame before it is copied into New. Compare it against getMouse() to
---- tell "the mouse is not being read" from "something zeroed the delta".
+--- CPad::TempMouseControllerState (0xB73404): this frame's raw read. Compare
+--- with getMouse() to tell an unread mouse from a zeroed delta.
 ---@return ffi.cdata* acp_MouseControllerState*
 function M.getMouseTemp()
     return mouseTemp
@@ -497,11 +400,8 @@ local MOVEMENT_FIELDS = {
 -- lock went on. nil means that pad is not locked.
 local savedCycleWeapon = {}
 
---- Hold the player still. Call every frame with `true` for as long as the lock
---- should hold - CPad::Update refills NewState from the real device, so a
---- single call locks a single frame - then once with `false` to release.
---- Releasing restores bDisablePlayerCycleWeapon to whatever it was when the
---- lock went on; calling with `false` while unlocked does nothing.
+--- Hold the player still: call every frame with `true` (CPad::Update refills
+--- NewState), then once with `false`, which restores bDisablePlayerCycleWeapon.
 ---@param state boolean lock (true) or release (false)
 ---@param padIndex number|nil default 0
 ---@return boolean locked whether the lock is on after this call
@@ -522,8 +422,7 @@ function M.lockMovement(state, padIndex)
     if savedCycleWeapon[padIndex] == nil then
         savedCycleWeapon[padIndex] = pad.bDisablePlayerCycleWeapon
     end
-    -- the wheel reaches the weapon switch through CControllerConfigManager,
-    -- ahead of NewState, so zeroing buttons alone would not stop it
+    -- The wheel reaches the weapon switch ahead of NewState.
     pad.bDisablePlayerCycleWeapon = 1
 
     local btn = pad.NewState.btn
@@ -545,19 +444,10 @@ end
 
 local cameraLookLocked = false
 
---- Hold the camera still. Like lockMovement, call every frame with `true` and
---- once with `false` to release; CPad::UpdateMouse refills the delta each
---- frame, so one call locks one frame.
----
---- Zeroes the mouse delta and wheel (the branch the camera actually takes on
---- keyboard and mouse, and the one DisablePlayerControls does not touch) plus
---- the right stick (the branch it falls back to when the mouse has not moved).
---- Nothing here persists, so releasing is just bookkeeping - stop calling it
---- and the next CPad::UpdateMouse hands the camera the real delta again.
----
---- The left stick can feed LookAround too, when the game swaps the axes for a
---- non-mouse control method. lockMovement already zeroes it, so run both if
---- you want the camera pinned on a gamepad.
+--- Hold the camera still: call every frame with `true`, once with `false`.
+--- Zeroes the mouse delta and wheel (the branch DisablePlayerControls does not
+--- touch) and the right stick. Nothing persists. On a gamepad run
+--- lockMovement too: the left stick can feed LookAround.
 ---@param state boolean lock (true) or release (false)
 ---@param padIndex number|nil default 0
 ---@return boolean locked whether the lock is on after this call
@@ -573,8 +463,7 @@ function M.lockCameraLook(state, padIndex)
     mouseState.x = 0
     mouseState.y = 0
 
-    -- m_fWheelMoved and the two wheel flags: camera zoom, not look, but the
-    -- player is not meant to be driving the camera at all while this is on
+    -- m_fWheelMoved and the two wheel flags (camera zoom).
     mouseState.z = 0
     mouseState.wheelUp = 0
     mouseState.wheelDown = 0
@@ -599,12 +488,9 @@ function M.getMouseSensitivity()
     return mouseAccelH[0], mouseAccelV[0]
 end
 
---- Write the sensitivity pair. Setting both to 0 is the other way to stop
---- mouse look, and it does not care when in the frame you call it, but
---- CMenuManager saves m_fMouseAccelHorzntl to gta_sa.set: if the player opens
---- the options menu or the game writes settings while you are holding it at 0,
---- their real sensitivity is gone. lockCameraLook does not have that problem,
---- so prefer it and treat this as a settings accessor.
+--- Write the sensitivity pair. CMenuManager saves the horizontal one to
+--- gta_sa.set, so a value held at 0 can replace the player's real setting:
+--- prefer lockCameraLook and scaleMouseDelta.
 ---@param horizontal number
 ---@param vertical number|nil defaults to horizontal * 0.6, the game's own ratio
 function M.setMouseSensitivity(horizontal, vertical)
@@ -613,38 +499,19 @@ function M.setMouseSensitivity(horizontal, vertical)
 end
 
 --[[
-    Per-frame look multiplier.
-
-    Cam.cpp multiplies this frame's mouse delta by m_fMouseAccelHorzntl /
-    Vertical. A script that wants "half speed while ADS" therefore has two
-    knobs, and only one of them is safe to turn every frame:
-
-        setMouseSensitivity(orig * mul)   writes the options-menu pair.
-                                          CMenuManager can save it to
-                                          gta_sa.set. Also fights the user if
-                                          they change Mouse Sensitivity while
-                                          the script is running.
-        scaleMouseDelta(mul)              writes NewMouseControllerState.x/y,
-                                          which TheCamera.Process consumes
-                                          later in the same tick and which
-                                          CPad::UpdateMouse overwrites next
-                                          frame. Nothing persists.
-
-    Call from the script thread (main / wait(0)), not a render callback: the
-    frame order in CGame::Process is UpdatePads -> Scripts -> World ->
-    TheCamera.Process, so a write here is what the camera actually sees. mul
-    of 1 is a no-op so the identity case does not touch memory; NaN is ignored
-    so a bad config cannot freeze look at 0*nan.
+    Per-frame look multiplier: scales NewMouseControllerState.x/y, which
+    TheCamera.Process reads later in the same tick and CPad::UpdateMouse
+    overwrites next frame (nothing persists, unlike setMouseSensitivity).
+    From the script thread only. mul 1 touches nothing; NaN is ignored.
 ]]
----@param mul number
 function M.scaleMouseDelta(mul)
     if type(mul) ~= 'number' or mul ~= mul or mul == 1 then return end
     if mouseState.x ~= 0 then mouseState.x = mouseState.x * mul end
     if mouseState.y ~= 0 then mouseState.y = mouseState.y * mul end
 end
 
---- Release every lock this module took. Wired to script teardown below so a
---- reload or an error cannot leave bDisablePlayerCycleWeapon stuck on.
+--- Release every lock this module took (also on script teardown, so a reload
+--- cannot leave bDisablePlayerCycleWeapon on).
 function M.shutdown()
     for padIndex in pairs(savedCycleWeapon) do
         M.lockMovement(false, padIndex)
@@ -652,8 +519,7 @@ function M.shutdown()
     cameraLookLocked = false
 end
 
--- pcall because the module has to stay loadable outside MoonLoader, where
--- addEventHandler does not exist. Same shape as akacross.cursor.
+-- pcall: addEventHandler does not exist outside MoonLoader.
 pcall(addEventHandler, 'onScriptTerminate', function(scr)
     if scr == script.this then M.shutdown() end
 end)

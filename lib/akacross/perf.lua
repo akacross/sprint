@@ -1,49 +1,42 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 --[[
-    akacross.perf - where this script's share of the frame goes.
-
-    One per Lua state (every MoonLoader script is its own). Loaded FIRST by
-    the entry, before anything else is required:
+    akacross.perf - where this script's share of the frame goes. One per Lua
+    state, loaded FIRST by the entry:
 
         do local ok, perf = pcall(require, 'akacross.perf')
            if ok then perf.setup{env = getfenv(1)} end end
 
-    /perf (registered by akacross.perf_host) switches every instrumented
-    script on or off together; until then each one costs a flag check per
-    wait() and per event handler call.
-
-    WHAT IS MEASURED, AND WHY THESE POINTS
-
-    A script only spends game-thread time when MoonLoader runs it, and
-    MoonLoader runs a script in exactly two ways: it resumes a coroutine (main
-    or a lua_thread) until the next wait(), or it calls an event handler. So:
+    /perf (akacross.perf_host) switches every instrumented script at once;
+    off, it costs a flag check per wait() and per handler call.
 
       thread  the slice from a wait() returning to the next wait() call in
               the same coroutine, keyed by the source line of that next
               wait() - which names the loop it belongs to.
-      event   every handler registered through addEventHandler (mimgui's
-              frame and window messages, samp.events' RPCs and packets) and
-              every global handler (function onWindowMessage...) - keyed by
-              event and by the file that registered it; RPCs and packets also
-              by their id.
-      ui      each akacross.window draw (inside an onD3DPresent event, so
-              NESTED: shown under it and not added to the total).
+      event   every handler registered through addEventHandler and every
+              global handler (function onWindowMessage...), keyed by event
+              and registering file; RPCs and packets also by id.
+      ui      each akacross.window draw (inside onD3DPresent, so NESTED:
+              shown under it and not added to the total).
 
-    Time is QueryPerformanceCounter (sub-microsecond). Allocation is the Lua
-    heap delta across the section: net of anything a GC step freed inside
-    it, so it is a floor, and a section that only frees reads as 0.
-
-    THE ORDER MATTERS. setup() replaces the env's wait and addEventHandler, so
-    a library that registers at require time (samp.events, akacross.mimgui)
-    is only seen if this ran first; a module that cached `local wait = wait`
-    before it is not.
-
-    Reports go to the host once a second as JSON (only numbers, strings and
-    JSON cross MoonLoader's Lua states). Turning the profiler on also wraps
-    the global handlers; turning it off puts them back.
+    Time is QueryPerformanceCounter; allocation is the Lua heap delta across
+    the section (net of GC inside it, so a floor). setup() replaces the env's
+    wait and addEventHandler, so it must run before any library registers or
+    caches them. Reports go to the host once a second as JSON.
 ]]
 
-local M = {_VERSION = '0.2.2'}  -- 0.2.2: a script that never waits is still switched (its own poller); 0.2.1: timed(); 0.2.0: exclusive coroutine time (resume/yield), events paused out of slices
+-- The host this module import()s, shipped with every mod requiring this file;
+-- the manifest generator reads SHIPS from the source, so the path is a literal.
+local SHIPS = { 'akacross/perf_host.lua' } -- luacheck: ignore
+
+local M = {_VERSION = '0.2.7'}
+-- lib or lib64 (akacross.platform; an install without it is 32-bit)
+local LIB do
+    local ok, p = pcall(require, 'akacross.platform')
+    LIB = ok and type(p) == 'table' and p.LIB or 'lib'
+end
+local okProtocol, protocol = pcall(require, 'akacross.host_protocol')
+-- the host protocol these calls belong to (akacross.host_protocol)
+M.PROTOCOL = 1
 M.HOST = 'akacross.perf_host'
 M.FLAG = 'akacross_perf'          -- SAMPFUNCS global: 0 off, N > 0 = run N
 
@@ -51,8 +44,7 @@ local ffi = require('ffi')
 
 -- ---------------------------------------------------------------- the clock
 -- Private names (__asm__): autofps declares QueryPerformanceCounter with its
--- own types, and a second declaration of the same name in its state would
--- fail its cdef and cost it the frame limiter.
+-- own types, and a clashing cdef would cost it the frame limiter.
 local now do
     local ok = pcall(ffi.cdef, [[
         int __stdcall akacross_perf_qpc(int64_t *count) __asm__("QueryPerformanceCounter");
@@ -69,13 +61,77 @@ local now do
     end
     if okFreq and perMs then
         local qpc = ffi.C.akacross_perf_qpc
-        now = function() qpc(box); return tonumber(box[0]) * perMs end
+        -- The count read as two 32-bit halves: tonumber(box[0]) boxed an
+        -- int64 cdata on every read, and every /perf row reads the clock
+        -- twice, so each row (and each parent of a nested one) was charged
+        -- for its own probe. Same value: exact below 2^53 like tonumber.
+        local half = ffi.abi('le') and ffi.cast('uint32_t*', box) or nil
+        if half then
+            now = function() qpc(box); return (half[0] + half[1] * 4294967296) * perMs end
+        else
+            now = function() qpc(box); return tonumber(box[0]) * perMs end
+        end
     else
         now = function() return os.clock() * 1000 end
     end
 end
 M.now = now
 local gcount = collectgarbage
+
+-- ------------------------------------------------------- the thread probe
+-- MoonLoader runs a script's coroutines and handlers on the game's thread.
+-- A wait() returning, or a handler called, on any other thread is logged once
+-- per thread with the module that started it: the suspect behind "cannot
+-- resume non-suspended coroutine" deaths.
+local checkThread do
+    local ok = pcall(ffi.cdef, [[
+        uint32_t __stdcall akacross_perf_tid(void) __asm__("GetCurrentThreadId");
+        void* __stdcall akacross_perf_thread(void) __asm__("GetCurrentThread");
+        int __stdcall akacross_perf_modat(uint32_t flags, const void* addr, void** mod) __asm__("GetModuleHandleExA");
+        uint32_t __stdcall akacross_perf_modname(void* mod, char* name, uint32_t size) __asm__("GetModuleFileNameA");
+        int32_t __stdcall akacross_perf_ntqit(void* thread, int cls, void* info, uint32_t len, uint32_t* got) __asm__("NtQueryInformationThread");
+    ]])
+    local tid = ok and pcall(function() return ffi.C.akacross_perf_tid end) and ffi.C.akacross_perf_tid
+    local ntdll = tid and select(2, pcall(ffi.load, 'ntdll'))
+    local gameTid
+    local told = {}
+
+    -- where a thread starts, as module+offset (ThreadQuerySetWin32StartAddress)
+    local function startOf()
+        local okStart, where = pcall(function()
+            if type(ntdll) ~= 'userdata' then return '?' end
+            local start = ffi.new('void*[1]')
+            if ntdll.akacross_perf_ntqit(ffi.C.akacross_perf_thread(), 9, start, ffi.sizeof('void*'), nil) ~= 0 then
+                return '?'
+            end
+            local va = tonumber(ffi.cast('uintptr_t', start[0]))
+            local mod = ffi.new('void*[1]')
+            -- GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | _UNCHANGED_REFCOUNT
+            if ffi.C.akacross_perf_modat(6, start[0], mod) == 0 then return ('0x%X'):format(va) end
+            local buf = ffi.new('char[260]')
+            local n = ffi.C.akacross_perf_modname(mod[0], buf, 260)
+            local name = n > 0 and ffi.string(buf, n):match('[^\\/]+$') or '?'
+            return ('%s+0x%X'):format(name, va - tonumber(ffi.cast('uintptr_t', mod[0])))
+        end)
+        return okStart and where or '?'
+    end
+
+    checkThread = function(what)
+        if not tid then return end
+        local id = tid()
+        if gameTid == nil then gameTid = id; return end
+        if id == gameTid or told[id] then return end
+        told[id] = true
+        local line = ('thread probe: %s ran on thread %d, not the game thread %d; that thread starts at %s\n%s')
+            :format(what, id, gameTid, startOf(), debug.traceback('', 3))
+        pcall(print, '[perf] ' .. line)
+        pcall(function() require('akacross.log').scope('perf').warn('%s', line) end)
+        return line
+    end
+    -- for the probe test: pretend the game thread is `id`
+    M._probeAsGame = function(id) gameTid, told = id, {} end
+end
+M.checkThread = checkThread
 
 -- ------------------------------------------------------------------ state
 local cfg = {name = '?', env = nil}
@@ -110,9 +166,8 @@ function M.finish(key, t0, m0, nested)
 end
 
 --- timed(key, fn, ...) -> fn(...): one nested row for a step inside a loop or
---- a handler (autobind's main tick, fastmap's map passes). Nested, so it is
---- shown under what contains it and not added to the script's total. Off, it
---- is one flag check and a call.
+--- handler, shown under its container and not added to the total. Off, a
+--- flag check and a call.
 local function finishTimed(key, t0, m0, ...)
     record(key, now() - t0, gcount('count') - m0, true)
     return ...
@@ -132,9 +187,11 @@ local function connect()
     local t = now()
     if t < nextConnect then return nil end
     nextConnect = t + 5000
-    local ok, found = pcall(import, getWorkingDirectory() .. '\\lib\\akacross\\perf_host.lua')
+    local ok, found = pcall(import, getWorkingDirectory() .. '\\' .. LIB .. '\\akacross\\perf_host.lua')
     host = script.find(M.HOST)
-    if ok and found and host then api, hostId = found, host.id end
+    if ok and found and host and (not okProtocol or protocol.check(found, M.PROTOCOL)) then
+        api, hostId = found, host.id
+    end
     return api
 end
 
@@ -164,8 +221,7 @@ local function report()
     sections, windowStart = {}, t
 end
 
--- Run from the wait() wrapper: in a coroutine, between this script's own
--- slices, so its cost is not charged to any of them.
+-- Run from the wait() wrapper, between this script's own slices.
 local function poll(t)
     if t < nextPoll then return end
     nextPoll = t + POLL_MS
@@ -189,9 +245,8 @@ local function poll(t)
     end
 end
 
--- A source as a row names it: the path under lib/ without the akacross/
--- prefix or a trailing /init.lua ("mimgui/v1_72", "samp/events/core.lua"),
--- else the file name (an entry: "hud.lua").
+-- A source as a row names it: the path under lib/ without akacross/ or
+-- /init.lua ("mimgui/v1_72", "samp/events/core.lua"), else the file name.
 local function shortPath(src)
     src = tostring(src or '?')
     local rel = src:match('[\\/]lib[\\/](.+)$') or src:match('^lib[\\/](.+)$')
@@ -208,19 +263,10 @@ end
 M._shortPath = shortPath
 
 -- ------------------------------------------------------------ wait slices
---[[
-    EXCLUSIVE time per coroutine. A slice opens when a coroutine gets control
-    back (wait() or coroutine.yield() returning, or its first resume) and
-    closes at its next wait() or yield(), keyed by that call's line. While it
-    resumes a child coroutine, or runs an event handler synchronously (a
-    sampSendChat firing onSendRpc), the slice is PAUSED, so the child's time
-    is the child's alone.
-
-    Without that, hud's update loop - its own coroutine, `wait(5)` then
-    `coroutine.yield()` back to main, which resumes it every pass - read as
-    4.1 ms/frame: its slice ran on through the time it sat yielded, and main's
-    slice counted the child's work again. The total came to 103% of the frame.
-]]
+-- Exclusive time per coroutine: a slice opens when a coroutine gets control
+-- back and closes at its next wait() or yield(), keyed by that call's line.
+-- It pauses while a child coroutine or a synchronous event handler runs, so
+-- nothing is counted twice.
 local weak = {__mode = 'k'}
 local openAt = setmetatable({}, weak)    -- coroutine -> ms the running part began
 local openMem = setmetatable({}, weak)   -- coroutine -> heap KB then
@@ -250,8 +296,8 @@ local function unpauseSlice(co)
     openAt[co], openMem[co] = now(), gcount('count')
 end
 
--- Record a slice already paused. Pause FIRST, name second: naming it builds
--- a debug.getinfo table, which would otherwise be charged to the slice.
+-- Record a slice already paused: naming it (debug.getinfo) must not be charged
+-- to it.
 local function closeSlice(co, key)
     record(key, accMs[co], accKB[co], false)
     accMs[co], accKB[co] = nil, nil
@@ -284,6 +330,7 @@ local function makeWait(realWait)
             if co and not pollerThread[co] and pauseSlice(co) then closeSlice(co, siteKey(3)) end
         end
         realWait(...)
+        checkThread('a wait() return')
         poll(now())
         if on then
             local co = running()
@@ -309,9 +356,8 @@ local function afterResume(parent, paused, child, ...)
     return ...
 end
 
---- The script's coroutine table, with resume and yield that keep the books.
---- A proxy, not the shared library table: MoonLoader resumes lua_threads
---- from C, and moondev's own scheduler uses the real coroutine.resume.
+--- The script's coroutine table, with book-keeping resume and yield. A proxy:
+--- MoonLoader resumes lua_threads from C, and moondev uses the real resume.
 local function makeCoroutine(real)
     local realResume, realYield = real.resume, real.yield
     return setmetatable({
@@ -353,8 +399,8 @@ local function finishEvent(key, co, paused, t0, m0, ...)
     return ...
 end
 
--- A handler can run inside a coroutine's slice (sampSendChat fires
--- onSendRpc there): pause that slice so the time is counted once.
+-- A handler inside a coroutine's slice (sampSendChat firing onSendRpc) pauses
+-- that slice.
 local function enterEvent()
     local co = running()
     local paused = co and pauseSlice(co) or false
@@ -366,6 +412,7 @@ local function wrapHandler(event, origin, fn)
     if BY_ID[event] then
         local byId = {}
         return function(id, ...)
+            checkThread(event)
             if not on then return fn(id, ...) end
             local k = byId[id]
             if not k then
@@ -377,15 +424,15 @@ local function wrapHandler(event, origin, fn)
         end
     end
     return function(...)
+        checkThread(event)
         if not on then return fn(...) end
         local co, paused = enterEvent()
         return finishEvent(key, co, paused, now(), gcount('count'), fn(...))
     end
 end
 
--- Global handlers MoonLoader calls by name. Wrapped while the profiler is on,
--- restored when it goes off. If MoonLoader looked a handler up once at load,
--- its rows simply never appear.
+-- Global handlers MoonLoader calls by name, wrapped while the profiler is on.
+-- A handler MoonLoader looked up once at load never shows.
 local GLOBAL_EVENTS = {
     'onD3DPresent', 'onWindowMessage', 'onReceiveRpc', 'onSendRpc', 'onReceivePacket',
     'onSendPacket', 'onScriptLoad', 'onSystemMessage', 'onD3DDeviceLost', 'onD3DDeviceReset',
@@ -442,11 +489,8 @@ function M.setup(opts)
         rawset(env, 'coroutine', makeCoroutine(realCo))
     end
 
-    --[[
-        The /perf switch is polled from wait(). A script that never waits - only
-        event handlers, like hzWallReplacer - would never see it, so every
-        script gets a thread that waits twice a second. Kept out of the rows.
-    ]]
+    -- The switch is polled from wait(); a script that never waits gets a thread
+    -- that waits twice a second (kept out of the rows).
     local lt = env.lua_thread
     if type(lt) == 'table' and type(lt.create) == 'function' and type(env.wait) == 'function' then
         local wrappedWait = env.wait

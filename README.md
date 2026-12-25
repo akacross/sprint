@@ -11,14 +11,19 @@ input device.
 
 ## Install
 
-Drop both files into your MoonLoader folder, keeping the paths:
+Drop the files into your MoonLoader folder, keeping the paths:
 
 ```
 moonloader/sprint.lua
 moonloader/lib/akacross/pad.lua
+moonloader/lib/akacross/platform.lua
 ```
 
-`lib/akacross/pad.lua` is required. It is the FFI layer that talks to `CPad`.
+Both library files are required. `pad.lua` is the FFI layer that talks to
+`CPad`, and `platform.lua` tells it which game it runs in.
+
+In ReSAMP, the 64-bit game, the same files go in `moonloader/lib64/akacross/`
+instead of `moonloader/lib/akacross/`.
 
 ## Why one tap per frame
 

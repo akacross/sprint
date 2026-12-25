@@ -1,6 +1,6 @@
 script_name("sprint")
 script_author("akacross")
-script_version("1.3")
+script_version("1.4")
 script_url("https://gitlab.com/akacross/sprint")
 
 -- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
